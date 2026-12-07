@@ -189,6 +189,14 @@ func newWarmedUpBreaker(t *testing.T, margin float64) *CircuitBreaker {
 
 func newWarmedUpBreakerWithConfig(t *testing.T, cfg Config) *CircuitBreaker {
 	t.Helper()
+	cb, _ := newWarmedUpBreakerWithClock(t, cfg)
+	return cb
+}
+
+// newWarmedUpBreakerWithClock is newWarmedUpBreakerWithConfig that also
+// returns the breaker's clock.
+func newWarmedUpBreakerWithClock(t *testing.T, cfg Config) (*CircuitBreaker, *fakeClock) {
+	t.Helper()
 	clock := newFakeClock()
 	cfg.WarmupDuration = 50 * time.Millisecond
 
@@ -203,7 +211,7 @@ func newWarmedUpBreakerWithConfig(t *testing.T, cfg Config) *CircuitBreaker {
 	if cb.Snapshot().IsWarmingUp {
 		t.Fatal("expected warm-up to be complete")
 	}
-	return cb
+	return cb, clock
 }
 
 func TestCircuitBreaker_SlowRequest_ClassifiedAsDegraded(t *testing.T) {
@@ -784,12 +792,17 @@ func TestCircuitBreaker_StaleLatencyIgnoredAfterRecovery(t *testing.T) {
 	}
 }
 
-func rampLatency(cb *CircuitBreaker) time.Duration {
+// rampLatency raises the latency by 2% every 20 requests, sent 10ms apart,
+// and returns the latency at which the circuit opened, or 0 if it never did.
+func rampLatency(cb *CircuitBreaker, clock *fakeClock) time.Duration {
 	for ms := 10.0; ms <= 1480; ms *= 1.02 {
 		latency := time.Duration(ms * float64(time.Millisecond))
-		executeWithLatency(cb, latency, true)
-		if cb.State() == StateOpen {
-			return latency
+		for i := 0; i < 20; i++ {
+			clock.Advance(10 * time.Millisecond)
+			executeWithLatency(cb, latency, true)
+			if cb.State() == StateOpen {
+				return latency
+			}
 		}
 	}
 	return 0
@@ -799,9 +812,9 @@ func TestCircuitBreaker_SlowRefRecent_MissesGradualDegradation(t *testing.T) {
 	cfg := DefaultConfig()
 	cfg.MinDwellTime = 0
 	cfg.SlowRequestReference = SlowRefRecent
-	cb := newWarmedUpBreakerWithConfig(t, cfg)
+	cb, clock := newWarmedUpBreakerWithClock(t, cfg)
 
-	if latency := rampLatency(cb); latency != 0 {
+	if latency := rampLatency(cb, clock); latency != 0 {
 		t.Fatalf("expected SlowRefRecent to stay closed on a gradual ramp, opened at %v", latency)
 	}
 	if got := cb.collector.DegradedRequests(); got != 0 {
@@ -813,9 +826,9 @@ func TestCircuitBreaker_SlowRefBaseline_DetectsGradualDegradation(t *testing.T) 
 	cfg := DefaultConfig()
 	cfg.MinDwellTime = 0
 	cfg.SlowRequestReference = SlowRefBaseline
-	cb := newWarmedUpBreakerWithConfig(t, cfg)
+	cb, clock := newWarmedUpBreakerWithClock(t, cfg)
 
-	latency := rampLatency(cb)
+	latency := rampLatency(cb, clock)
 	if latency == 0 {
 		t.Fatal("expected SlowRefBaseline to open the circuit on a gradual ramp")
 	}
@@ -832,9 +845,8 @@ func TestCircuitBreaker_SlowRefBaseline_ShortSpikeDoesNotTrip(t *testing.T) {
 	cb := newWarmedUpBreakerWithConfig(t, cfg)
 
 	// A 3.5x spike, above the default 3.0 margin, over 10 requests, then back
-	// to normal. The spike raises Dt to about 3.5, lowering theta_t to about
-	// 0.17, above the 0.10 failure rate of the slow requests. A spike over 18
-	// or more of the 100 requests in the window would trip the circuit.
+	// to normal. The 0.10 failure rate of the slow requests stays below
+	// ThetaBase, which rising latency does not lower for slow requests.
 	const spike = 10
 	for i := 0; i < spike; i++ {
 		executeWithLatency(cb, 35*time.Millisecond, true)
@@ -848,6 +860,221 @@ func TestCircuitBreaker_SlowRefBaseline_ShortSpikeDoesNotTrip(t *testing.T) {
 	}
 	if got := cb.collector.DegradedRequests(); got != spike {
 		t.Errorf("expected every spike request to be classified as slow, got %d", got)
+	}
+}
+
+// newSlowTripBreaker returns a warmed-up breaker with a 10ms baseline, so
+// requests above 30ms are slow, and without MinDwellTime.
+func newSlowTripBreaker(t *testing.T, slowTripDuration time.Duration) (*CircuitBreaker, *fakeClock) {
+	t.Helper()
+	cfg := DefaultConfig()
+	cfg.MinDwellTime = 0
+	cfg.SlowTripDuration = slowTripDuration
+	return newWarmedUpBreakerWithClock(t, cfg)
+}
+
+// sendEvery sends n requests of the given latency and outcome, advancing the
+// clock by gap before each, and returns how many were sent before the
+// circuit opened (n if it stayed closed).
+func sendEvery(cb *CircuitBreaker, clock *fakeClock, n int, gap, latency time.Duration, success bool) int {
+	for i := 0; i < n; i++ {
+		clock.Advance(gap)
+		executeWithLatency(cb, latency, success)
+		if cb.State() == StateOpen {
+			return i
+		}
+	}
+	return n
+}
+
+func TestCircuitBreaker_SlowTrip_BurstFillingWindowDoesNotTrip(t *testing.T) {
+	cb, clock := newSlowTripBreaker(t, time.Second)
+
+	// A 20ms throttling stall at 5,000 requests per second fills the whole
+	// window with slow requests, then latency returns to normal.
+	sendEvery(cb, clock, 100, 200*time.Microsecond, 50*time.Millisecond, true)
+	sendEvery(cb, clock, 5000, 200*time.Microsecond, 10*time.Millisecond, true)
+
+	if cb.State() != StateClosed {
+		t.Fatalf("State() = %v, want Closed after a burst shorter than SlowTripDuration", cb.State())
+	}
+}
+
+func TestCircuitBreaker_SlowTrip_LowTrafficBurstDoesNotTrip(t *testing.T) {
+	cb, clock := newSlowTripBreaker(t, time.Second)
+
+	// At 10 requests per second the window spans 10s, so a 2s burst stays in
+	// it for longer than SlowTripDuration; it is still a single burst.
+	sendEvery(cb, clock, 20, 100*time.Millisecond, 50*time.Millisecond, true)
+	sendEvery(cb, clock, 200, 100*time.Millisecond, 10*time.Millisecond, true)
+
+	if cb.State() != StateClosed {
+		t.Fatalf("State() = %v, want Closed: the burst must not trip once it ages in the window", cb.State())
+	}
+}
+
+func TestCircuitBreaker_SlowTrip_SustainedSlownessTrips(t *testing.T) {
+	cb, clock := newSlowTripBreaker(t, time.Second)
+
+	// 200 requests per second, all slow: 60 of the 100 outcomes in the
+	// window are slow after 0.3s, which reaches ThetaBase, and the circuit
+	// opens SlowTripDuration later.
+	sent := sendEvery(cb, clock, 1000, 5*time.Millisecond, 50*time.Millisecond, true)
+
+	if cb.State() != StateOpen {
+		t.Fatal("expected sustained slowness to open the circuit")
+	}
+	if elapsed := time.Duration(sent+1) * 5 * time.Millisecond; elapsed < 1300*time.Millisecond || elapsed > 1400*time.Millisecond {
+		t.Errorf("opened after %v of slowness, want 0.3s to reach ThetaBase plus SlowTripDuration (1s)", elapsed)
+	}
+}
+
+func TestCircuitBreaker_SlowTrip_InterruptedConditionRestarts(t *testing.T) {
+	cb, clock := newSlowTripBreaker(t, time.Second)
+
+	// Two 0.5s periods of slowness, separated by enough normal traffic to
+	// bring the failure rate back under the threshold. The condition lasts a
+	// little longer than each period, until the slow requests have left the
+	// window (about 0.4s here), but less than SlowTripDuration.
+	sendEvery(cb, clock, 100, 5*time.Millisecond, 50*time.Millisecond, true)
+	sendEvery(cb, clock, 200, 5*time.Millisecond, 10*time.Millisecond, true)
+	sendEvery(cb, clock, 100, 5*time.Millisecond, 50*time.Millisecond, true)
+
+	if cb.State() != StateClosed {
+		t.Fatalf("State() = %v, want Closed: neither period lasted SlowTripDuration", cb.State())
+	}
+}
+
+func TestCircuitBreaker_SlowTrip_ErrorsTripWithoutDelay(t *testing.T) {
+	cb, _ := newSlowTripBreaker(t, time.Second)
+
+	// Three errors out of four, never five in a row, with no time passing:
+	// errors alone reach the threshold, so SlowTripDuration does not apply.
+	for i := 0; i < 400 && cb.State() == StateClosed; i++ {
+		executeWithLatency(cb, 10*time.Millisecond, i%4 == 3)
+	}
+
+	if cb.State() != StateOpen {
+		t.Fatal("expected a 75% error rate to open the circuit without waiting")
+	}
+}
+
+func TestCircuitBreaker_SlowThreshold_NotLoweredByLatency(t *testing.T) {
+	cb, clock := newSlowTripBreaker(t, 0)
+
+	// 40% of requests at 5x the baseline. The latency raises Dt to about 3,
+	// so the adaptive threshold falls below 0.4, but slow requests are
+	// compared with ThetaBase (0.6).
+	for i := 0; i < 300; i++ {
+		latency := 10 * time.Millisecond
+		if i%5 < 2 {
+			latency = 50 * time.Millisecond
+		}
+		clock.Advance(5 * time.Millisecond)
+		executeWithLatency(cb, latency, true)
+	}
+
+	if cb.State() != StateClosed {
+		t.Fatalf("State() = %v, want Closed: 40%% slow requests are below ThetaBase", cb.State())
+	}
+	if theta := cb.Snapshot().ThetaT; theta >= 0.4 {
+		t.Errorf("ThetaT = %v, want below 0.4 so the scenario would have tripped on it", theta)
+	}
+}
+
+func TestCircuitBreaker_ErrorThreshold_LoweredByLatency(t *testing.T) {
+	cb, _ := newSlowTripBreaker(t, time.Second)
+
+	// 30% errors while successful requests take 5x the baseline. The error
+	// rate is below ThetaBase but above the adaptive threshold, so the
+	// circuit opens without waiting for SlowTripDuration.
+	for i := 0; i < 400 && cb.State() == StateClosed; i++ {
+		executeWithLatency(cb, 50*time.Millisecond, i%10 >= 3)
+	}
+
+	if cb.State() != StateOpen {
+		t.Fatal("expected a 30% error rate at 5x latency to open the circuit")
+	}
+}
+
+func TestCircuitBreaker_SlowTrip_ZeroTripsAtOnce(t *testing.T) {
+	cb, clock := newSlowTripBreaker(t, 0)
+
+	sendEvery(cb, clock, 100, 200*time.Microsecond, 50*time.Millisecond, true)
+
+	if cb.State() != StateOpen {
+		t.Fatal("expected SlowTripDuration = 0 to open the circuit on the burst")
+	}
+}
+
+// newHalfOpenSlowTripBreaker returns a breaker like newSlowTripBreaker that
+// has been opened by consecutive errors and is ready to admit a probe.
+func newHalfOpenSlowTripBreaker(t *testing.T) (*CircuitBreaker, *fakeClock) {
+	t.Helper()
+	cb, clock := newSlowTripBreaker(t, time.Second)
+	for i := 0; i < cb.cfg.ConsecutiveFailures; i++ {
+		executeWithLatency(cb, 10*time.Millisecond, false)
+	}
+	if cb.State() != StateOpen {
+		t.Fatal("expected consecutive errors to open the circuit")
+	}
+	clock.Advance(cb.cfg.RecoveryTimeout)
+	return cb, clock
+}
+
+func TestCircuitBreaker_HalfOpenProbe_SlowSuccessIsInconclusive(t *testing.T) {
+	cb, clock := newHalfOpenSlowTripBreaker(t)
+
+	// Probes succeed, but above the 30ms slow limit: each one frees its slot
+	// for the next, and the circuit stays Half-Open. They keep completing,
+	// so the circuit does not reopen as if a probe had hung.
+	before := cb.collector.DegradedRequests()
+	for i := 0; i < 10; i++ {
+		if err := executeWithLatency(cb, 50*time.Millisecond, true); err != nil {
+			t.Fatalf("probe %d: error %v, want the slot of the previous slow probe to be free", i, err)
+		}
+		clock.Advance(cb.cfg.RecoveryTimeout / 4)
+	}
+
+	if got := cb.collector.DegradedRequests(); got != before+10 {
+		t.Errorf("expected every probe to be classified as slow, got %d new slow requests", got-before)
+	}
+	if cb.State() != StateHalfOpen {
+		t.Fatalf("State() = %v, want HalfOpen while probes are slow", cb.State())
+	}
+
+	// Latency is back to normal: the next probe closes the circuit.
+	executeWithLatency(cb, 10*time.Millisecond, true)
+	if cb.State() != StateClosed {
+		t.Errorf("State() = %v, want Closed after a probe that is not slow", cb.State())
+	}
+}
+
+func TestCircuitBreaker_HalfOpenProbe_ErrorAfterSlowProbeReopens(t *testing.T) {
+	cb, _ := newHalfOpenSlowTripBreaker(t)
+
+	executeWithLatency(cb, 50*time.Millisecond, true)
+	executeWithLatency(cb, 10*time.Millisecond, false)
+
+	if cb.State() != StateOpen {
+		t.Errorf("State() = %v, want Open after a failed probe", cb.State())
+	}
+}
+
+func TestCircuitBreaker_HalfOpenProbe_SlowProbeLimitsConcurrency(t *testing.T) {
+	cb, _ := newHalfOpenSlowTripBreaker(t)
+
+	// A probe is in flight: further requests are rejected until it completes.
+	generation, _, err := cb.machine.AllowRequest()
+	if err != nil {
+		t.Fatalf("AllowRequest() error = %v, want the probe to be admitted", err)
+	}
+	if err := executeWithLatency(cb, 10*time.Millisecond, true); !errors.Is(err, ErrTooManyRequests) {
+		t.Fatalf("Execute() error = %v, want ErrTooManyRequests while the probe is in flight", err)
+	}
+	cb.onRequestComplete(generation, 50*time.Millisecond, true)
+	if err := executeWithLatency(cb, 50*time.Millisecond, true); err != nil {
+		t.Errorf("Execute() error = %v, want a new probe once the slow one completed", err)
 	}
 }
 

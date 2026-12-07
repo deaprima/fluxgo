@@ -16,6 +16,20 @@
   and the baseline is kept. Until `MinRequests` new latencies arrive, the circuit
   uses `ThetaBase`, and `SlowRefRecent` classification is inactive.
 - Latencies of requests admitted before the latest transition are ignored.
+- A Half-Open probe that succeeds but is classified as slow is now
+  inconclusive: it frees its slot for another probe and the circuit stays
+  Half-Open, instead of reopening for another `RecoveryTimeout`. The circuit
+  closes on the first probe that is not slow. During a traffic spike, one
+  probe just above the slow limit kept a healthy downstream cut off after the
+  spike had ended. While the downstream stays slow, callers get
+  `ErrTooManyRequests` rather than `ErrOpenState`.
+- The adaptive threshold `theta_t = ThetaBase / Dt` now applies to the error
+  rate only. The failure rate with slow requests counted is compared with
+  `ThetaBase` (clamped to `[ThetaMin, ThetaMax]`). Before, rising latency both
+  turned requests slow and lowered the threshold they were compared with, so
+  during a traffic spike slow requests making up 13% of the window were enough
+  to open the circuit. Without errors, the circuit now opens once 60% of the
+  window is slow, at any latency.
 - A panic in `req` now propagates without being recovered and re-raised.
 - The minimum Go version is lowered from 1.26.4 to 1.21.
 
@@ -26,7 +40,15 @@
   about 60 failed requests to fill the outcome window. Set it to 0 for the
   previous behavior.
 - `Config.SlowRequestReference`: classify slow requests against the recent
-  percentile (`SlowRefRecent`, default) or the healthy baseline (`SlowRefBaseline`).
+  percentile (`SlowRefRecent`) or the healthy baseline (`SlowRefBaseline`,
+  default).
+- `Config.SlowTripDuration` (default 1s): the failure rate with slow requests
+  counted must stay at or above its threshold for this long, over at least
+  `WindowSize` new outcomes, before the circuit opens. Errors still open it at
+  once. At high throughput the outcome window
+  covers a few milliseconds, so a single CPU throttling stall during a traffic
+  spike filled it with slow requests and opened the circuit on a healthy
+  downstream. Set it to 0 for the previous behavior.
 - `Settings.IsSuccessful`, with the same semantics as gobreaker.
 - MIT license.
 - Fuzz test, scenario tests, runnable examples, and a benchmark comparison with
@@ -34,7 +56,8 @@
 
 ### Fixed
 - Half-Open no longer gets stuck when a probe never completes: once every probe
-  slot is taken and `RecoveryTimeout` has passed, the circuit returns to Open.
+  slot is taken and the newest probe was admitted `RecoveryTimeout` ago, the
+  circuit returns to Open.
 - `runtime.Goexit` inside `req` is recorded as a failure and no longer leaks a
   probe slot.
 - `Counts` saturates at `math.MaxUint32` instead of wrapping around.
