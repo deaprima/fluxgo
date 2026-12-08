@@ -101,6 +101,14 @@ type tbScenario struct {
 	// toxic returns the latency that the fault adds to a request sent to the
 	// inner hop at time t, and whether the request fails instead.
 	toxic func(t time.Duration, rng *rand.Rand) (added time.Duration, fail bool)
+
+	// softFail, if not nil, reports whether a request sent at time t that
+	// did not time out fails anyway, after its normal latency, as a
+	// downstream answering 500 does.
+	softFail func(t time.Duration, rng *rand.Rand) bool
+
+	// seed seeds the random source of the replay; 0 means 1.
+	seed int64
 }
 
 // load returns how close the containers are to their CPU limit at time t,
@@ -463,7 +471,11 @@ func (r tbResult) String() string {
 // every request admitted at a hop, in completion order.
 func runTestbed(sc tbScenario, prof tbProfile, newBreaker tbBreakerFactory, observe func(hop int, at, latency time.Duration)) tbResult {
 	clock := newFakeClock()
-	rng := rand.New(rand.NewSource(1))
+	seed := sc.seed
+	if seed == 0 {
+		seed = 1
+	}
+	rng := rand.New(rand.NewSource(seed))
 	var (
 		now    time.Duration
 		events tbEvents
@@ -498,6 +510,9 @@ func runTestbed(sc tbScenario, prof tbProfile, newBreaker tbBreakerFactory, obse
 		outer += stalls[tbOuter].delay(start + outer)
 		if outer >= tbClientTimeout {
 			return min(inner, tbClientTimeout), tbClientTimeout, false
+		}
+		if sc.softFail != nil && sc.softFail(start, rng) {
+			return inner, outer, false
 		}
 		return inner, outer, true
 	}
