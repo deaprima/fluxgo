@@ -53,6 +53,10 @@
 - MIT license.
 - Fuzz test, scenario tests, runnable examples, and a benchmark comparison with
   gobreaker in the separate `bench` module.
+- `CircuitBreaker.LastTripReason` and `Snapshot.LastTripReason` report the
+  rule behind the most recent transition to Open: consecutive errors, the
+  error rate reaching thetaT, sustained slow requests, or a failed Half-Open
+  probe. It is set before `OnStateChange` runs, so the callback can log it.
 
 ### Fixed
 - Half-Open no longer gets stuck when a probe never completes: once every probe
