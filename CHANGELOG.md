@@ -1,6 +1,6 @@
 # Changelog
 
-## v0.3.0 - Unreleased
+## v0.3.0 - 2026-12-10
 
 ### Changed
 - By default, a successful request is classified as slow when its latency
