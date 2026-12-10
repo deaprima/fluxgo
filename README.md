@@ -287,6 +287,30 @@ fmt.Println(snap.IsWarmingUp)      // warmup still active?
 This is intended for the testbed's `GET /debug/cb` endpoint and external
 dashboard tooling. All fields are read under their respective component locks.
 
+### Trip reason
+
+`LastTripReason()` reports which rule opened the circuit most recently:
+
+| Value | Rule |
+|---|---|
+| `consecutive_errors` | `ConsecutiveFailures` errors in a row |
+| `error_rate` | Error rate reached the adaptive threshold θt |
+| `slow_requests` | Failure rate, with slow requests counted, reached `ThetaBase` for `SlowTripDuration` |
+| `half_open_probe` | A Half-Open probe failed or timed out |
+| `none` | The circuit has never opened |
+
+The reason is set before `OnStateChange` runs, so the callback can log it:
+
+```go
+OnStateChange: func(name string, from, to fluxgo.State) {
+    if to == fluxgo.StateOpen {
+        log.Printf("%s opened: %s", name, cb.LastTripReason())
+    }
+},
+```
+
+It is also available as `Snapshot().LastTripReason`.
+
 ## Algorithm Complexity
 
 | Component | Time | Space |
@@ -332,6 +356,7 @@ differs, and the trip decision is the adaptive threshold rather than a callback.
 | `ErrOpenState` | `ErrOpenState` | Same sentinel error |
 | `ErrTooManyRequests` | `ErrTooManyRequests` | Same sentinel error when the Half-Open probe quota is reached |
 | — | `cb.Snapshot()` | fluxgo-only: observability accessor |
+| — | `cb.LastTripReason()` | fluxgo-only: rule behind the last trip |
 
 ## Mode Switching for Testbed (CB_MODE)
 

@@ -54,15 +54,16 @@ type Counts struct {
 // Snapshot is a point-in-time read-only view of the circuit breaker's internal signals.
 type Snapshot struct {
 	State            State
-	St               float64 // current EWMA latency
-	Pt               float64 // current rolling percentile
-	Dt               float64 // degradation ratio
-	ThetaT           float64 // current adaptive threshold, applied to the error rate
-	Sbase            float64 // healthy-state EWMA baseline
-	Pbase            float64 // healthy-state percentile baseline
-	FailureRate      float64 // current failure rate in the outcome window
-	DegradedRequests int64   // requests classified as slow
-	IsWarmingUp      bool    // true if no baseline has been set yet
+	St               float64    // current EWMA latency
+	Pt               float64    // current rolling percentile
+	Dt               float64    // degradation ratio
+	ThetaT           float64    // current adaptive threshold, applied to the error rate
+	Sbase            float64    // healthy-state EWMA baseline
+	Pbase            float64    // healthy-state percentile baseline
+	FailureRate      float64    // current failure rate in the outcome window
+	DegradedRequests int64      // requests classified as slow
+	IsWarmingUp      bool       // true if no baseline has been set yet
+	LastTripReason   TripReason // rule behind the most recent transition to Open
 }
 
 // CircuitBreaker is the main entry point of fluxgo. It orchestrates all
@@ -95,6 +96,10 @@ type CircuitBreaker struct {
 	// noSlowTrip. slowTripRequests is the lifetime request count at that time.
 	slowTripSince    int64
 	slowTripRequests int64
+
+	// lastTripReason holds the TripReason of the most recent transition to Open.
+	// It is set before OnStageChange runs, so the callback can read it.
+	lastTripReason int32
 }
 
 // noSlowTrip marks slowTripSince as unset.
@@ -143,6 +148,10 @@ func newCircuitBreakerWithClock(s Settings, now func() time.Time) *CircuitBreake
 func (cb *CircuitBreaker) Execute(req func() (interface{}, error)) (interface{}, error) {
 	generation, change, err := cb.machine.AllowRequest()
 	if change.occurred() {
+		if change.to == StateOpen {
+			// A Half-Open probe did not complete in time
+			cb.setTripReason(TripHalfOpenProbe)
+		}
 		cb.handleTransition(change.from, change.to)
 	}
 	if err != nil {
@@ -210,6 +219,7 @@ func (cb *CircuitBreaker) Snapshot() Snapshot {
 		FailureRate:      cb.collector.FailureRate(),
 		DegradedRequests: cb.collector.DegradedRequests(),
 		IsWarmingUp:      cb.estimator.IsWarmingUp(),
+		LastTripReason:   cb.LastTripReason(),
 	}
 }
 
@@ -269,6 +279,7 @@ func (cb *CircuitBreaker) onRequestComplete(generation uint64, latency time.Dura
 		switch {
 		case !success:
 			if cb.machine.OnHalfOpenFailure(generation) {
+				cb.setTripReason(TripHalfOpenProbe)
 				cb.handleTransition(StateHalfOpen, StateOpen)
 			}
 		case slow:
@@ -279,7 +290,8 @@ func (cb *CircuitBreaker) onRequestComplete(generation uint64, latency time.Dura
 			}
 		}
 	case StateClosed:
-		if cb.shouldTrip(n, fr, errorRate, thetaT, streak) && cb.machine.tripClosed(generation) {
+		if reason := cb.shouldTrip(n, fr, errorRate, thetaT, streak); reason != TripNone && cb.machine.tripClosed(generation) {
+			cb.setTripReason(reason)
 			cb.handleTransition(StateClosed, StateOpen)
 		}
 	}
@@ -300,8 +312,8 @@ func (cb *CircuitBreaker) recordErrorStreak(generation uint64, success bool) int
 	return atomic.AddInt64(&cb.consecutiveErrors, 1)
 }
 
-// shouldTrip reports whether a Closed circuit should open. With at least
-// MinRequests outcomes in the window, either rule opens it:
+// shouldTrip returns the rule that opens a Closed circuit, or TripNone if it
+// should stay closed. With at least MinRequests outcomes in the window, either rule opens it:
 //   - the error rate reaches thetaT, the adaptive threshold, which falls as
 //     latency rises above the baseline;
 //   - the failure rate, with slow requests counted as failures, reaches the
@@ -311,12 +323,12 @@ func (cb *CircuitBreaker) recordErrorStreak(generation uint64, success bool) int
 //
 // Regardless of the window, streak consecutive errors reaching
 // Config.ConsecutiveFailures also open it.
-func (cb *CircuitBreaker) shouldTrip(outcomes int, failureRate, errorRate, thetaT float64, streak int64) bool {
+func (cb *CircuitBreaker) shouldTrip(outcomes int, failureRate, errorRate, thetaT float64, streak int64) TripReason {
 	if cb.cfg.ConsecutiveFailures > 0 && streak >= int64(cb.cfg.ConsecutiveFailures) {
-		return true
+		return TripConsecutiveErrors
 	}
 	if outcomes >= cb.cfg.MinRequests && errorRate >= thetaT {
-		return true
+		return TripErrorRate
 	}
 	if outcomes < cb.cfg.MinRequests || failureRate < cb.slowThreshold() {
 		// Load first: on the hot path the timer is almost always unset, and
@@ -324,12 +336,23 @@ func (cb *CircuitBreaker) shouldTrip(outcomes int, failureRate, errorRate, theta
 		if atomic.LoadInt64(&cb.slowTripSince) != noSlowTrip {
 			atomic.StoreInt64(&cb.slowTripSince, noSlowTrip)
 		}
-		return false
+		return TripNone
 	}
-	if cb.cfg.SlowTripDuration == 0 {
-		return true
+	if cb.cfg.SlowTripDuration == 0 || cb.slowTripSustained() {
+		return TripSlowRequests
 	}
-	return cb.slowTripSustained()
+	return TripNone
+}
+
+// LastTripReason returns the rule behind the most recent transition to Open,
+// or TripNone if the circuit has never opened. It is set before
+// OnStateChange runs, so the callback can read it.
+func (cb *CircuitBreaker) LastTripReason() TripReason {
+	return TripReason(atomic.LoadInt32(&cb.lastTripReason))
+}
+
+func (cb *CircuitBreaker) setTripReason(r TripReason) {
+	atomic.StoreInt32(&cb.lastTripReason, int32(r))
 }
 
 // slowThreshold returns the threshold that the failure rate, with slow
